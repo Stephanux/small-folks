@@ -84,6 +84,7 @@
         "row_link":    "/view/user",
         "row_link_col": 0,
         "auth": true,
+        "roles": ["administrateur", "enseignant"],
         "return_type": "html"
     },
     "GET/view/user": {
@@ -95,6 +96,7 @@
         "form_columns": 2,
         "form_fullwidth_fields": ["addresse1", "addresse2", "city"],
         "auth":        true,
+        "roles": ["administrateur", "enseignant"],
         "data_resources": {
             "code_countries": "countries",
             "function":       "functions"
@@ -112,7 +114,8 @@
         "allowed_mime": "image/jpeg,image/png",
         "return_type":  "redirect",
         "redirect_to":  "/users",
-        "auth":         true
+        "auth":         true,
+        "roles": ["administrateur", "enseignant"]
     },
     "POST/update_user": {
         "plugin": "./target/release/libplugin_sql.so",
@@ -120,13 +123,14 @@
         "view": "",
         "return_type": "redirect",
         "auth": true,
+        "roles": ["administrateur", "enseignant"],
         "redirect_to": "/users"
     },
     "GET/communes": {
         "plugin": "./target/release/libplugin_sql.so",
         "sql": "SELECT Code_commune_INSEE, Nom_de_la_commune, Code_postal FROM communes ORDER BY Code_commune_INSEE",
         "view": "generics/tableGeneric.hbs",
-        "auth": true,
+        "auth": false,
         "return_type": "html"
     },
     "GET/countries": {

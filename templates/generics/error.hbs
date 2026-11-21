@@ -1,13 +1,26 @@
-<!DOCTYPE html>
-<html lang="fr">
-<head>
-  <meta charset="UTF-8">
-  <title>Erreur</title>
-  <style>body { font-family: sans-serif; margin: 2rem; color: #c00; }</style>
-</head>
-<body>
-  <h1>Erreur</h1>
-  <p>{{error}}</p>
-  <a href="/">← Retour</a>
-</body>
-</html>
+{{> partials/header page_title="Erreur"}}
+{{> partials/nav}}
+
+<div class="container">
+  {{!--
+    Données reçues du dispatcher (render_error_page) :
+      status : code HTTP (403, 500...)      title : titre court
+      error  : message détaillé             user  : utilisateur connecté ou null
+  --}}
+  <div class="error-box" style="max-width:640px; margin:2rem auto; padding:1.5rem; border:1px solid #e0b4b4; border-radius:8px; background:#fff6f6;">
+    <h1 style="margin-top:0; color:#9f3a38;">{{#if status}}{{status}} — {{/if}}{{#if title}}{{title}}{{else}}Erreur{{/if}}</h1>
+    <p>{{error}}</p>
+
+    {{#if user}}
+      <p style="color:#666; font-size:.9rem;">
+        Connecté en tant que {{user.first_name}} {{user.name}} ({{user.function}}).
+      </p>
+    {{else}}
+      <p><a href="/login">Se connecter</a></p>
+    {{/if}}
+
+    <p><a href="javascript:history.back()">← Retour</a> · <a href="/">Accueil</a></p>
+  </div>
+</div>
+
+{{> partials/footer}}

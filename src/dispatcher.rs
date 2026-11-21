@@ -1,9 +1,9 @@
 use handlebars::{DirectorySourceOptionsBuilder, Handlebars};
 use crate::app_security::{sanitize_header, sanitize_html, sanitize_log, sanitize_redirect};
-use plugin_core::{ActionContext, AppState, Plugin, PluginResult};
+use plugin_core::{ActionContext, AppState, Plugin, PluginResult, SessionUser};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tide::{Request, Response};
 
 /// Structure d'une action dans config_actions.json
@@ -71,6 +71,10 @@ pub struct ActionConfig {
     /// Si true : exige un cookie session_id valide avant d'exécuter le plugin
     #[serde(default)]
     pub auth:         bool,
+    /// Rôles autorisés (valeur du champ `function` de l'utilisateur). Vide = tous les
+    /// utilisateurs authentifiés. Non vide : implique `auth: true`, sinon 403.
+    #[serde(default)]
+    pub roles:        Vec<String>,
     #[serde(default)]
     pub form_action: Option<String>,   // ← nouveau action a placer dans l'attribut du même nom du formulaire.
     #[serde(default = "default_form_columns")]
@@ -215,7 +219,7 @@ impl Dispatcher {
         };
 
         // ── Vérification authentification ────────────────────────────────────
-        if action.auth {
+        if action.auth || !action.roles.is_empty() {
             let session_id = ctx.params.get("session_id").cloned().unwrap_or_default();
             let authenticated = if session_id.is_empty() {
                 false
@@ -248,6 +252,27 @@ impl Dispatcher {
             }
         }
 
+        // ── Utilisateur connecté (injecté dans toutes les vues HTML) ─────────
+        // Null si pas de session valide : {{#if user}} est alors faux dans les templates.
+        let current_user = {
+            let sid = ctx.params.get("session_id").map(String::as_str).unwrap_or("");
+            session_user_json(&req.state().sessions, sid)
+        };
+
+        // ── Contrôle des rôles (clé "roles" de l'action) ─────────────────────
+        // L'authentification est déjà vérifiée ci-dessus : current_user est donc non nul.
+        if !action.roles.is_empty() {
+            let function = current_user.get("function")
+                .and_then(|f| f.as_str())
+                .unwrap_or("");
+            let allowed = action.roles.iter().any(|r| r.eq_ignore_ascii_case(function));
+            if !allowed {
+                eprintln!("[auth] 403 {} {} : rôle '{}' non autorisé (requis : {:?})",
+                    sanitize_log(&method), sanitize_log(&path), sanitize_log(function), action.roles);
+                return self.render_error_page(403, "Accès refusé", "Vos droits ne permettent pas d'accéder à cette page.", &ctx, &current_user);
+            }
+        }
+
         // ── Exécution du plugin ───────────────────────────────────────────────
         if let Some(plugin_path) = &action.plugin {
             if !plugin_path.is_empty() {
@@ -276,11 +301,11 @@ impl Dispatcher {
 
                             // ── Cas standard ─────────────────────────────────
                             PluginResult::Data(data) => {
-                                return self.render_data(data, &ctx, &action.fields_meta, &action.fields);
+                                return self.render_data(data, &ctx, &action.fields_meta, &action.fields, &current_user);
                             }
                             PluginResult::Error(e) => {
                                 eprintln!("[dispatcher] Plugin error: {}", e);
-                                return self.render_error(500, &e);
+                                return self.render_error_page(500, "Erreur", &e, &ctx, &current_user);
                             }
 
                             // ── Login réussi ──────────────────────────────────
@@ -348,12 +373,13 @@ impl Dispatcher {
         }
 
         // Route sans plugin
-        self.render_data(serde_json::Value::Null, &ctx, &action.fields_meta, &action.fields)
+        self.render_data(serde_json::Value::Null, &ctx, &action.fields_meta, &action.fields, &current_user)
     }
         // ── Rendu selon return_type ───────────────────────────────────────────
         fn render_data(&self, data: serde_json::Value, ctx: &ActionContext,
                        metas: &HashMap<String, FieldMeta>,
-                       fields: &[FieldDef]) -> tide::Result {
+                       fields: &[FieldDef],
+                       user: &serde_json::Value) -> tide::Result {
             match ctx.return_type.as_str() {
                 "json" => {
                     let body = serde_json::to_string(&data)?;
@@ -435,6 +461,12 @@ impl Dispatcher {
                     let mut data = data;
                     apply_fields_meta(&mut data, &all_metas);
 
+                    // Utilisateur connecté : {{user.name}}, {{user.function}}... dans toutes les vues
+                    // (n'écrase pas une clé "user" déjà fournie par le plugin)
+                    if let serde_json::Value::Object(m) = &mut data {
+                        m.entry("user").or_insert_with(|| user.clone());
+                    }
+
                     // DEBUG temporaire — JSON final envoyé au template
                     println!("[dispatcher] data envoyée au template '{}' :\n{}",
                         sanitize_log(view_name),
@@ -490,6 +522,32 @@ impl Dispatcher {
               .to_string()
     }
 
+    /// Erreur affichée avec generics/error.hbs pour les routes HTML (menu, utilisateur, style),
+    /// JSON `{"error": ...}` pour les autres routes ou si le template est absent/invalide.
+    /// `msg` est transmis brut : Handlebars échappe lui-même `{{error}}`.
+    fn render_error_page(&self, status: u16, title: &str, msg: &str,
+                         ctx: &ActionContext, user: &serde_json::Value) -> tide::Result {
+        if ctx.return_type != "html" {
+            return self.render_error(status, msg);
+        }
+        let data = serde_json::json!({
+            "status": status,
+            "title":  title,
+            "error":  msg,
+            "user":   user,
+        });
+        match self.hbs.render("generics/error", &data) {
+            Ok(html) => Ok(Response::builder(status)
+                .body(html)
+                .content_type("text/html;charset=utf-8")
+                .build()),
+            Err(e) => {
+                eprintln!("[dispatcher] Template generics/error indisponible : {}", e);
+                self.render_error(status, msg)
+            }
+        }
+    }
+
     fn render_error(&self, status: u16, msg: &str) -> tide::Result {
         // sanitize_html protège contre le XSS si le message contient
         // des données utilisateur (ex: nom de plugin, erreur SQL)
@@ -498,6 +556,31 @@ impl Dispatcher {
             .body(serde_json::json!({ "error": safe_msg }).to_string())
             .content_type("application/json")
             .build())
+    }
+}
+
+/// Utilisateur de la session en JSON pour les templates (Null si absent ou expiré).
+/// Seuls les champs non sensibles sont exposés : jamais session_id, JWT ni expiration.
+fn session_user_json(
+    sessions:   &Mutex<HashMap<String, SessionUser>>,
+    session_id: &str,
+) -> serde_json::Value {
+    if session_id.is_empty() { return serde_json::Value::Null; }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sess = sessions.lock().unwrap();
+    match sess.get(session_id) {
+        Some(u) if u.expires_at > now => serde_json::json!({
+            "id":         u.id_users,
+            "login":      u.login,
+            "name":       u.name,
+            "first_name": u.first_name,
+            "function":   u.function,
+            "office":     u.office,
+        }),
+        _ => serde_json::Value::Null,
     }
 }
 
