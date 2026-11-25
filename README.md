@@ -172,7 +172,7 @@ HTTP response
 Le `Dispatcher` (`src/dispatcher.rs`) possède trois éléments : l'annuaire des actions lu dans `config_actions.json`, la table des plugins déjà chargés (`HashMap<String, Box<dyn Plugin>>`) et le moteur Handlebars. Pour chaque requête :
 
 1. **Résolution de l'action** : la clé `"MÉTHODE/chemin"` (ex. `GET/capteurs/chart/:sensor_id`) est recherchée dans `config_actions.json`. Les segments `:param` de l'URL, la query string et le corps du formulaire sont fusionnés dans `ctx.params`.
-2. **Authentification** : si l'action porte `"auth": true`, le dispatcher vérifie le cookie `session_id` (voir la section Authentification) avant d'aller plus loin.
+2. **Authentification et rôles** : si l'action porte `"auth": true` (ou une liste `"roles"` non vide), le dispatcher vérifie le cookie `session_id` (voir la section Authentification), puis, si `roles` est défini, que la `function` de l'utilisateur figure dans la liste (sinon `403`) avant d'aller plus loin.
 3. **Choix du plugin** : si le champ `plugin` est non vide, le dispatcher en extrait le nom à partir du chemin du `.so`, puis cherche ce nom dans sa table de plugins. Un plugin absent produit une erreur HTTP 500 (« Plugin non chargé »).
 4. **Exécution** : le dispatcher appelle `plugin.execute(&ctx, &state)`. L'`ActionContext` transporte tout ce dont le plugin a besoin (`sql`, `collection`, `params`...), si bien que le plugin ignore tout de la route.
 5. **Traitement du résultat** : selon le `PluginResult` renvoyé (`Data`, `Error`, `AuthSuccess`, `AuthError`, `AuthLogout`), le dispatcher rend une vue, renvoie du JSON, redirige (HTTP 303) ou affiche une erreur.
@@ -191,6 +191,79 @@ Avant d'appeler Handlebars, le dispatcher normalise ce que le plugin a renvoyé 
 | Objet personnalisé (health, auth) | passe intact |
 | Objet qui contient déjà une clé `data` (formGeneric enrichi) | passe intact |
 | Action avec `form_action` | injection de `form_action`, `form_columns` et des champs pleine largeur dans l'enveloppe |
+
+### Utilisateur connecté dans les vues (`user`)
+
+Pour toute route `return_type: "html"`, le dispatcher ajoute au contexte Handlebars une clé `user` : les informations de l'utilisateur de la session, ou `null` si personne n'est connecté (ou si la session a expiré).
+
+```json
+"user": { "id": 3, "login": "steph", "name": "MASCARON", "first_name": "Stéphane",
+          "function": "enseignant", "office": "" }
+```
+
+Seuls ces champs non sensibles sont exposés : jamais le `session_id`, le JWT ni la date d'expiration. Les routes `json` ne sont pas modifiées, et une clé `user` déjà fournie par un plugin n'est pas écrasée.
+
+Dans les templates, avec le helper `compare` :
+
+```handlebars
+{{!-- menu différent selon le rôle (nav.hbs) --}}
+{{#if user}}
+  <span>{{user.first_name}} {{user.name}} ({{user.function}})</span>
+  {{#compare user.function "admin"}}<a href="/admin">Administration</a>{{/compare}}
+  <a href="/logout">Déconnexion</a>
+{{else}}
+  <a href="/login">Connexion</a>
+{{/if}}
+
+{{!-- bouton désactivé pour les autres rôles --}}
+<button type="submit" {{#compare user.function "admin" operator="!="}}disabled{{/compare}}>Supprimer</button>
+
+{{!-- côté JavaScript --}}
+<script>const currentUser = {{{json user}}};</script>
+```
+
+- Dans un `{{#each}}`, le contexte change : utiliser `@root.user.function`.
+- Les partials (`{{> partials/nav}}`) héritent du contexte et voient `user`.
+- Sans session, `user` vaut `null` : `{{#compare user.function "admin"}}` est faux, `operator="!="` est vrai.
+
+### Contrôle d'accès par rôle (`roles`)
+
+Masquer un bouton ne protège rien : un utilisateur peut appeler la route directement. La clé `roles` d'une action impose le contrôle **côté serveur**, avant l'appel du plugin :
+
+```json
+"POST/delete_user": {
+    "plugin": "./target/release/libplugin_sql.so",
+    "sql": "DELETE FROM users WHERE id_users = :id",
+    "return_type": "redirect",
+    "redirect_to": "/users",
+    "roles": ["admin"]
+}
+```
+
+| Situation | Réponse |
+|---|---|
+| `roles` absent ou `[]` | comportement habituel (`auth` seul) |
+| non connecté | `401` JSON (route `json`) ou redirection `/login?next=…` (route HTML) |
+| connecté, rôle absent de la liste | `403` (page `generics/error.hbs` pour une route HTML, JSON sinon) |
+| connecté, rôle présent | le plugin est exécuté |
+
+- La valeur comparée est la colonne `function` renvoyée par la requête de login ; la comparaison ignore la casse.
+- Le rôle est lu dans la session en mémoire : après un changement en base, l'utilisateur doit se reconnecter.
+- Serde ignore silencieusement les clés inconnues : `role` au lieu de `roles` laisserait la route ouverte à tous les utilisateurs connectés. Tester chaque route protégée avec un compte non autorisé.
+- Un refus est journalisé : `[auth] 403 POST /delete_user : rôle 'enseignant' non autorisé (requis : ["admin"])`.
+
+### Page d'erreur (`generics/error.hbs`)
+
+Pour les routes HTML, le `403` et les erreurs de plugin (`PluginResult::Error`, statut `500`) sont rendus avec `templates/generics/error.hbs` (menu, style, utilisateur). Le template reçoit :
+
+| Clé | Contenu |
+|---|---|
+| `status` | code HTTP (`403`, `500`…) |
+| `title` | titre court (« Accès refusé », « Erreur ») |
+| `error` | message détaillé (échappé par Handlebars : `{{error}}`) |
+| `user` | utilisateur connecté ou `null` |
+
+Les routes `json`, ainsi que les erreurs `404` (route introuvable) et celles du moteur de templates, restent en JSON `{"error": "..."}`. Si `generics/error.hbs` est absent ou invalide, le dispatcher retombe aussi sur le JSON.
 
 ### Redirection après login et paramètre `next`
 
@@ -226,6 +299,7 @@ Après un login réussi, la cible est `LOGIN_REDIRECT` si `next` est vide, sinon
 | `return_type` | string | `json` | `html`, `json` ou `redirect` |
 | `redirect_to` | string | `/` | URL de redirection |
 | `auth` | bool | `false` | Exige une session valide |
+| `roles` | array | `[]` | Rôles autorisés (champ `function` de l'utilisateur), ex. `["admin", "enseignant"]`. Non vide : implique `auth: true`, `403` si le rôle n'est pas dans la liste |
 
 ### Règle template selon le cas d'usage
 

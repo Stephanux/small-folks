@@ -173,7 +173,7 @@ HTTP response
 The `Dispatcher` (`src/dispatcher.rs`) owns three things: the action directory read from `config_actions.json`, the table of already-loaded plugins (`HashMap<String, Arc<dyn Plugin>>`) and the Handlebars engine. For each request:
 
 1. **Action resolution**: the `"METHOD/path"` key (e.g. `GET/capteurs/chart/:sensor_id`) is looked up in `config_actions.json`. The URL `:param` segments, the query string and the form body are merged into `ctx.params`.
-2. **Authentication**: if the action has `"auth": true`, the dispatcher checks the `session_id` cookie (see the Authentication section) before going further.
+2. **Authentication and roles**: if the action has `"auth": true` (or a non-empty `"roles"` list), the dispatcher checks the `session_id` cookie (see the Authentication section), then, if `roles` is defined, that the user's `function` is in the list (otherwise `403`) before going further.
 3. **Plugin selection**: if the `plugin` field is non-empty, the dispatcher extracts the plugin name from the `.so` path, then looks that name up in its plugin table. A missing plugin produces an HTTP 500 error ("Plugin not loaded").
 4. **Execution**: the dispatcher calls `plugin.execute(&ctx, &state)`. The `ActionContext` carries everything the plugin needs (`sql`, `collection`, `params`...), so the plugin knows nothing about the route.
 5. **Result handling**: depending on the returned `PluginResult` (`Data`, `Error`, `AuthSuccess`, `AuthError`, `AuthLogout`), the dispatcher renders a view, returns JSON, redirects (HTTP 303) or shows an error.
@@ -192,6 +192,79 @@ Before calling Handlebars, the dispatcher normalizes what the plugin returned:
 | Custom object (health, auth) | passed through untouched |
 | Object that already has a `data` key (enriched formGeneric) | passed through untouched |
 | Action with `form_action` | `form_action`, `form_columns` and full-width fields injected into the envelope |
+
+### Logged-in user in the views (`user`)
+
+For every `return_type: "html"` route, the dispatcher adds a `user` key to the Handlebars context: the session user's information, or `null` if nobody is logged in (or the session has expired).
+
+```json
+"user": { "id": 3, "login": "steph", "name": "MASCARON", "first_name": "Stéphane",
+          "function": "enseignant", "office": "" }
+```
+
+Only these non-sensitive fields are exposed: never the `session_id`, the JWT or the expiry date. `json` routes are not modified, and a `user` key already provided by a plugin is not overwritten.
+
+In templates, with the `compare` helper:
+
+```handlebars
+{{!-- role-dependent menu (nav.hbs) --}}
+{{#if user}}
+  <span>{{user.first_name}} {{user.name}} ({{user.function}})</span>
+  {{#compare user.function "admin"}}<a href="/admin">Administration</a>{{/compare}}
+  <a href="/logout">Log out</a>
+{{else}}
+  <a href="/login">Log in</a>
+{{/if}}
+
+{{!-- button disabled for other roles --}}
+<button type="submit" {{#compare user.function "admin" operator="!="}}disabled{{/compare}}>Delete</button>
+
+{{!-- JavaScript side --}}
+<script>const currentUser = {{{json user}}};</script>
+```
+
+- Inside an `{{#each}}` the context changes: use `@root.user.function`.
+- Partials (`{{> partials/nav}}`) inherit the context and see `user`.
+- Without a session, `user` is `null`: `{{#compare user.function "admin"}}` is false, `operator="!="` is true.
+
+### Role-based access control (`roles`)
+
+Hiding a button protects nothing: a user can call the route directly. An action's `roles` key enforces the check **on the server side**, before the plugin is called:
+
+```json
+"POST/delete_user": {
+    "plugin": "./target/release/libplugin_sql.so",
+    "sql": "DELETE FROM users WHERE id_users = :id",
+    "return_type": "redirect",
+    "redirect_to": "/users",
+    "roles": ["admin"]
+}
+```
+
+| Situation | Response |
+|---|---|
+| `roles` absent or `[]` | usual behaviour (`auth` only) |
+| not logged in | `401` JSON (`json` route) or redirect to `/login?next=…` (HTML route) |
+| logged in, role not in the list | `403` (`generics/error.hbs` page for an HTML route, JSON otherwise) |
+| logged in, role in the list | the plugin is executed |
+
+- The compared value is the `function` column returned by the login query; the comparison is case-insensitive.
+- The role is read from the in-memory session: after a change in the database, the user must log in again.
+- Serde silently ignores unknown keys: `role` instead of `roles` would leave the route open to every logged-in user. Test each protected route with an unauthorized account.
+- A denial is logged: `[auth] 403 POST /delete_user : rôle 'enseignant' non autorisé (requis : ["admin"])`.
+
+### Error page (`generics/error.hbs`)
+
+For HTML routes, the `403` and plugin errors (`PluginResult::Error`, status `500`) are rendered with `templates/generics/error.hbs` (menu, style, user). The template receives:
+
+| Key | Content |
+|---|---|
+| `status` | HTTP code (`403`, `500`…) |
+| `title` | short title ("Accès refusé", "Erreur") |
+| `error` | detailed message (escaped by Handlebars: `{{error}}`) |
+| `user` | logged-in user or `null` |
+
+`json` routes, as well as `404` errors (route not found) and template-engine errors, remain JSON `{"error": "..."}`. If `generics/error.hbs` is missing or invalid, the dispatcher also falls back to JSON.
 
 ### Post-login redirect and the `next` parameter
 
@@ -227,6 +300,7 @@ After a successful login, the target is `LOGIN_REDIRECT` if `next` is empty, oth
 | `return_type` | string | `json` | `html`, `json` or `redirect` |
 | `redirect_to` | string | `/` | Redirect URL |
 | `auth` | bool | `false` | Requires a valid session |
+| `roles` | array | `[]` | Allowed roles (the user's `function` field), e.g. `["admin", "enseignant"]`. Non-empty: implies `auth: true`, `403` if the role is not in the list |
 
 ### Template rule by use case
 
