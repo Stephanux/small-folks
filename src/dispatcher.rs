@@ -39,6 +39,11 @@ pub struct FieldDef {
 #[derive(Debug, Deserialize, Clone)]
 pub struct ActionConfig {
     pub plugin:       Option<String>,
+    /// Mode d'exécution du plugin POUR CETTE ROUTE : "native" ou "process".
+    /// Surcharge le "mode" de la section "plugins". main.rs renseigne toujours
+    /// ce champ au démarrage (route > section "plugins" > "native").
+    #[serde(default)]
+    pub mode:         Option<String>,
     // SQL
     pub sql:          Option<String>,
     // MongoDB
@@ -96,16 +101,58 @@ pub struct ActionConfig {
 }
 
 
+/// Configuration d'un plugin dans la section "plugins" de config_actions.json :
+///
+/// ```json
+/// "plugins": {
+///   "sql": { "mode": "process", "bin": "./target/release/plugin_sql",
+///            "env": ["DATABASE_URL"] }
+/// }
+/// ```
+#[derive(Debug, Deserialize)]
+pub struct PluginConfig {
+    /// "native" (défaut) : la bibliothèque `.so` est chargée dans l'hôte.
+    /// "process"         : le binaire `bin` est lancé en processus séparé.
+    #[serde(default = "default_plugin_mode")]
+    pub mode: String,
+    /// Chemin du binaire — obligatoire en mode "process".
+    #[serde(default)]
+    pub bin: Option<String>,
+    /// Liste blanche des variables d'environnement transmises au plugin
+    /// (le reste de l'environnement de l'hôte lui est coupé).
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Nombre maximal d'appels simultanés vers ce plugin.
+    #[serde(default = "default_max_conns")]
+    pub max_conns: usize,
+    /// Délai maximal d'un appel, en secondes.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_plugin_mode() -> String { "native".to_string() }
+fn default_max_conns() -> usize { 8 }
+fn default_timeout_secs() -> u64 { 10 }
+
+/// Backend d'exécution d'un plugin : la bibliothèque `.so` chargée dans
+/// l'hôte (mode natif) ou un processus séparé supervisé (mode processus).
+/// Les backends sont indexés par "<nom>:<mode>" (ex. "sql:native", "sql:process") :
+/// un même plugin peut ainsi exister dans les deux modes (surcharge par route).
+pub enum Backend {
+    Native(Arc<dyn Plugin>),
+    Process(Arc<plugin_core::client::ManagedPlugin>),
+}
+
 pub struct Dispatcher {
-    config:  HashMap<String, ActionConfig>,
-    plugins: HashMap<String, Arc<dyn Plugin>>,
-    hbs:     Arc<Handlebars<'static>>,
+    config:   HashMap<String, ActionConfig>,
+    backends: HashMap<String, Backend>,
+    hbs:      Arc<Handlebars<'static>>,
 }
 
 impl Dispatcher {
     pub fn new(
         config:        HashMap<String, ActionConfig>,
-        plugins:       HashMap<String, Box<dyn Plugin>>,
+        backends:      HashMap<String, Backend>,
         templates_dir: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut hbs = Handlebars::new();
@@ -122,12 +169,8 @@ impl Dispatcher {
 
 
 
-        // Box<dyn Plugin> → Arc<dyn Plugin> : permet de passer le plugin à spawn_blocking ('static)
-        let plugins: HashMap<String, Arc<dyn Plugin>> =
-            plugins.into_iter().map(|(k, v)| (k, Arc::from(v))).collect();
-
         println!("Templates Handlebars chargés depuis : {}", templates_dir);
-        Ok(Self { config, plugins, hbs: Arc::new(hbs) })
+        Ok(Self { config, backends, hbs: Arc::new(hbs) })
     }
 
     pub async fn handle(&self, mut req: Request<AppState>) -> tide::Result {
@@ -274,15 +317,21 @@ impl Dispatcher {
         }
 
         // ── Exécution du plugin ───────────────────────────────────────────────
+        // Deux backends possibles (voir la section "plugins" du JSON) :
+        //   Native  — la .so est chargée dans l'hôte (spawn_blocking) ;
+        //   Process — le binaire tourne à côté, IPC socket Unix (vrai await).
         if let Some(plugin_path) = &action.plugin {
             if !plugin_path.is_empty() {
-                let plugin_name = self.plugin_name_from_path(plugin_path);
-                match self.plugins.get(&plugin_name) {
+                let plugin_name = plugin_name_from_path(plugin_path);
+                let mode = action.mode.as_deref().unwrap_or("native");
+                match self.backends.get(&format!("{}:{}", plugin_name, mode)) {
                     None => return self.render_error(500,
-                        &format!("Plugin '{}' non chargé", plugin_name)),
-                    Some(plugin) => {
-                        // Plugin synchrone (FFI) : exécuté dans le pool de threads bloquants
-                        // pour ne jamais bloquer un thread de l'exécuteur Tide.
+                        &format!("Plugin '{}' (mode '{}') non chargé", plugin_name, mode)),
+
+                    // ── Backend natif (.so chargée dans l'hôte) ──────────────
+                    Some(Backend::Native(plugin)) => {
+                        // Plugin synchrone (FFI) : exécuté dans le pool de threads
+                        // bloquants pour ne jamais bloquer un thread de Tide.
                         let plugin  = Arc::clone(plugin);
                         let state   = req.state().clone();
                         let handle  = state.handle.clone();
@@ -297,76 +346,51 @@ impl Dispatcher {
                                 return self.render_error(500, "Erreur interne du plugin");
                             }
                         };
-                        match result {
+                        return self.finish(result, &ctx, &action, &current_user, &req.state().sessions).await;
+                    }
 
-                            // ── Cas standard ─────────────────────────────────
-                            PluginResult::Data(data) => {
-                                return self.render_data(data, &ctx, &action.fields_meta, &action.fields, &current_user);
+                    // ── Backend processus (IPC socket Unix) ──────────────────
+                    Some(Backend::Process(m)) => {
+                        // Vrai await : aucun thread bloqué ; concurrence bornée
+                        // par le sémaphore du client (max_conns) + timeout.
+                        //
+                        // Exception : l'opération "me" lit le cache de sessions
+                        // de l'hôte, inaccessible depuis un autre processus. Le
+                        // dispatcher la répond lui-même (parité avec le natif).
+                        let result = if ctx.operation == "me" {
+                            let sid = ctx.params.get("session_id")
+                                .map(String::as_str).unwrap_or("");
+                            me_from_sessions(&req.state().sessions, sid)
+                        } else {
+                            // Tide tourne sur l'exécuteur async-std : le client de
+                            // plugin utilise la socket et les délais de TOKIO, qui
+                            // exigent un runtime tokio ("there is no reactor
+                            // running"). L'appel est donc lancé sur le runtime de
+                            // l'hôte (Handle::spawn) et son JoinHandle est attendu
+                            // d'ici — même principe que spawn_blocking.
+                            let m       = Arc::clone(m);
+                            let ctx_job = ctx.clone();
+                            let handle  = req.state().handle.clone();
+                            let outcome = handle
+                                .spawn(async move { m.call(&ctx_job).await })
+                                .await;
+                            match outcome {
+                                Ok(Ok(r)) => r,
+                                Ok(Err(e)) => {
+                                    eprintln!("[dispatcher] Plugin '{}' : {}", plugin_name, e);
+                                    return self.render_error_page(
+                                        e.http_status(),
+                                        "Service indisponible",
+                                        "Le service demandé ne répond pas. Réessayez dans un instant.",
+                                        &ctx, &current_user);
+                                }
+                                Err(e) => {
+                                    eprintln!("[dispatcher] Appel au plugin '{}' interrompu : {}", plugin_name, e);
+                                    return self.render_error(500, "Erreur interne du plugin");
+                                }
                             }
-                            PluginResult::Error(e) => {
-                                eprintln!("[dispatcher] Plugin error: {}", e);
-                                return self.render_error_page(500, "Erreur", &e, &ctx, &current_user);
-                            }
-
-                            // ── Login réussi ──────────────────────────────────
-                            // IMPORTANT : Tide écrase les headers en double.
-                            // On doit utiliser insert_cookie() pour poser
-                            // plusieurs cookies sur la même réponse.
-                            PluginResult::AuthSuccess { session_id, jwt, redirect_to, user: _ } => {
-                                let session_ttl = std::env::var("SESSION_TTL_SECONDS")
-                                    .unwrap_or_else(|_| "3600".to_string())
-                                    .parse::<i64>()
-                                    .unwrap_or(3600);
-
-                                // next vide → LOGIN_REDIRECT ; sinon on n'accepte qu'un chemin local
-                                let target = if redirect_to.trim().is_empty() {
-                                    std::env::var("LOGIN_REDIRECT").unwrap_or_else(|_| "/index".to_string())
-                                } else {
-                                    sanitize_redirect(&redirect_to)
-                                };
-
-                                let mut res = tide::Response::new(303);
-                                res.insert_header("Location", target.as_str());
-
-                                // Cookie session_id — HttpOnly (non accessible JS)
-                                res.insert_header(
-                                    "Set-Cookie",
-                                    format!(
-                                        "session_id={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
-                                        sanitize_header(&session_id), session_ttl
-                                    ).as_str(),
-                                );
-                                // Cookie jwt — accessible JS pour les appels API
-                                // On utilise append_header pour ne pas écraser session_id
-                                res.append_header(
-                                    "Set-Cookie",
-                                    format!(
-                                        "jwt_token={}; Path=/; Max-Age={}; SameSite=Lax",
-                                        sanitize_header(&jwt), session_ttl
-                                    ).as_str(),
-                                );
-                                return Ok(res);
-                            }
-
-                            // ── Login échoué ──────────────────────────────────
-                            PluginResult::AuthError(msg) => {
-                                eprintln!("[auth] Échec login : {}", msg);
-                                return Ok(Response::builder(303)
-                                    .header("Location", "/login?error=1")
-                                    .build());
-                            }
-
-                            // ── Logout ────────────────────────────────────────
-                            PluginResult::AuthLogout { redirect_to } => {
-                                let mut res = tide::Response::new(303);
-                                res.insert_header("Location", redirect_to.as_str());
-                                res.insert_header("Set-Cookie",
-                                    "session_id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
-                                res.append_header("Set-Cookie",
-                                    "jwt_token=; Path=/; Max-Age=0; SameSite=Lax");
-                                return Ok(res);
-                            }
-                        }
+                        };
+                        return self.finish(result, &ctx, &action, &current_user, &req.state().sessions).await;
                     }
                 }
             }
@@ -375,6 +399,117 @@ impl Dispatcher {
         // Route sans plugin
         self.render_data(serde_json::Value::Null, &ctx, &action.fields_meta, &action.fields, &current_user)
     }
+
+    /// Rendu commun aux deux backends (natif et processus) : transforme le
+    /// `PluginResult` en réponse HTTP (données, erreur, login, logout).
+    ///
+    /// Les sessions sont gérées ici : sur `AuthSuccess` le dispatcher insère
+    /// l'utilisateur dans le cache (indispensable en mode processus où le
+    /// plugin n'y a pas accès ; redondant mais idempotent en natif), sur
+    /// `AuthLogout` il le retire.
+    async fn finish(
+        &self,
+        result: PluginResult,
+        ctx: &ActionContext,
+        action: &ActionConfig,
+        current_user: &serde_json::Value,
+        sessions: &Arc<Mutex<HashMap<String, SessionUser>>>,
+    ) -> tide::Result {
+        match result {
+            // ── Cas standard ─────────────────────────────────────────────────
+            PluginResult::Data(data) => {
+                self.render_data(data, ctx, &action.fields_meta, &action.fields, current_user)
+            }
+            PluginResult::Error(e) => {
+                eprintln!("[dispatcher] Plugin error: {}", e);
+                self.render_error_page(500, "Erreur", &e, ctx, current_user)
+            }
+
+            // ── Login réussi ──────────────────────────────────────────────────
+            // IMPORTANT : Tide écrase les headers en double.
+            // On utilise insert_header() puis append_header() pour poser
+            // plusieurs cookies sur la même réponse.
+            PluginResult::AuthSuccess { session_id, jwt, redirect_to, user } => {
+                let session_ttl = std::env::var("SESSION_TTL_SECONDS")
+                    .unwrap_or_else(|_| "3600".to_string())
+                    .parse::<i64>()
+                    .unwrap_or(3600);
+
+                // Insertion de la session côté hôte (mode processus : le plugin
+                // n'a pas accès au cache ; mode natif : insertion idempotente).
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let session_user = SessionUser {
+                    id_users:   user.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    login:      user.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    name:       user.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    first_name: user.get("first_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    function:   user.get("function").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    office:     user.get("office").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    expires_at: now + session_ttl.max(0) as u64,
+                };
+                {
+                    let mut sess = sessions.lock().unwrap();
+                    sess.retain(|_, v| v.expires_at > now);
+                    sess.insert(session_id.clone(), session_user);
+                }
+
+                // next vide → LOGIN_REDIRECT ; sinon on n'accepte qu'un chemin local
+                let target = if redirect_to.trim().is_empty() {
+                    std::env::var("LOGIN_REDIRECT").unwrap_or_else(|_| "/index".to_string())
+                } else {
+                    sanitize_redirect(&redirect_to)
+                };
+
+                let mut res = tide::Response::new(303);
+                res.insert_header("Location", target.as_str());
+
+                // Cookie session_id — HttpOnly (non accessible JS)
+                res.insert_header(
+                    "Set-Cookie",
+                    format!(
+                        "session_id={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+                        sanitize_header(&session_id), session_ttl
+                    ).as_str(),
+                );
+                // Cookie jwt — accessible JS pour les appels API
+                res.append_header(
+                    "Set-Cookie",
+                    format!(
+                        "jwt_token={}; Path=/; Max-Age={}; SameSite=Lax",
+                        sanitize_header(&jwt), session_ttl
+                    ).as_str(),
+                );
+                Ok(res)
+            }
+
+            // ── Login échoué ──────────────────────────────────────────────────
+            PluginResult::AuthError(msg) => {
+                eprintln!("[auth] Échec login : {}", msg);
+                Ok(Response::builder(303)
+                    .header("Location", "/login?error=1")
+                    .build())
+            }
+
+            // ── Logout ────────────────────────────────────────────────────────
+            PluginResult::AuthLogout { redirect_to } => {
+                // Retrait de la session côté hôte (idempotent en natif).
+                if let Some(sid) = ctx.params.get("session_id") {
+                    sessions.lock().unwrap().remove(sid);
+                }
+                let mut res = tide::Response::new(303);
+                res.insert_header("Location", redirect_to.as_str());
+                res.insert_header("Set-Cookie",
+                    "session_id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+                res.append_header("Set-Cookie",
+                    "jwt_token=; Path=/; Max-Age=0; SameSite=Lax");
+                Ok(res)
+            }
+        }
+    }
+
         // ── Rendu selon return_type ───────────────────────────────────────────
         fn render_data(&self, data: serde_json::Value, ctx: &ActionContext,
                        metas: &HashMap<String, FieldMeta>,
@@ -512,16 +647,6 @@ impl Dispatcher {
         None
     }
 
-    fn plugin_name_from_path(&self, path: &str) -> String {
-        let filename = path.split('/').last().unwrap_or(path);
-        let no_ext   = filename.split('.').next().unwrap_or(filename);
-        let no_lib   = no_ext.strip_prefix("lib").unwrap_or(no_ext);
-        no_lib.strip_prefix("plugin_")
-              .or_else(|| no_lib.strip_prefix("plugin-"))
-              .unwrap_or(no_lib)
-              .to_string()
-    }
-
     /// Erreur affichée avec generics/error.hbs pour les routes HTML (menu, utilisateur, style),
     /// JSON `{"error": ...}` pour les autres routes ou si le template est absent/invalide.
     /// `msg` est transmis brut : Handlebars échappe lui-même `{{error}}`.
@@ -556,6 +681,51 @@ impl Dispatcher {
             .body(serde_json::json!({ "error": safe_msg }).to_string())
             .content_type("application/json")
             .build())
+    }
+}
+
+/// Nom du plugin déduit du chemin référencé dans config_actions.json
+/// ("./target/release/libplugin_sql.so" → "sql").
+/// Fonction libre : utilisée par le dispatcher ET par main.rs.
+pub fn plugin_name_from_path(path: &str) -> String {
+    let filename = path.split('/').last().unwrap_or(path);
+    let no_ext   = filename.split('.').next().unwrap_or(filename);
+    let no_lib   = no_ext.strip_prefix("lib").unwrap_or(no_ext);
+    no_lib.strip_prefix("plugin_")
+          .or_else(|| no_lib.strip_prefix("plugin-"))
+          .unwrap_or(no_lib)
+          .to_string()
+}
+
+/// Répond à l'opération "me" pour un plugin auth en mode processus : le cache
+/// de sessions vit dans l'hôte, le plugin ne peut pas le lire. Parité stricte
+/// avec `do_me` de la version native (plugins/plugin_auth/src/lib.rs).
+fn me_from_sessions(
+    sessions:   &Mutex<HashMap<String, SessionUser>>,
+    session_id: &str,
+) -> PluginResult {
+    if session_id.is_empty() {
+        return PluginResult::Error("Non authentifié".into());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sess = sessions.lock().unwrap();
+    match sess.get(session_id) {
+        None => PluginResult::Error("Session invalide ou expirée".into()),
+        Some(user) if user.expires_at <= now => {
+            PluginResult::Error("Session expirée".into())
+        }
+        Some(user) => PluginResult::Data(serde_json::json!({
+            "id_users":   user.id_users,
+            "login":      user.login,
+            "name":       user.name,
+            "first_name": user.first_name,
+            "function":   user.function,
+            "office":     user.office,
+            "expires_at": user.expires_at,
+        })),
     }
 }
 

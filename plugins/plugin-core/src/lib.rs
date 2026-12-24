@@ -1,7 +1,8 @@
-
-/* plugin_core : fichier de définition des types de données et des données nécessaires au chargement d'un plugin. 
+/* plugin_core : fichier de définition des types de données et des données nécessaires au chargement d'un plugin.
 notament : sessionUser, Appstate, ActionContext, PluginResult,  */
+pub mod client;
 pub mod db;
+pub mod ipc;
 use sqlx::MySqlPool;
 use tokio::runtime::Handle;
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ pub struct SessionUser {
 }
 
 /// État partagé injecté dans chaque requête Tide.
+/// Utilisé uniquement par l'hôte et les plugins NATIFS (mode cdylib) :
+/// un plugin en mode « processus » n'y a jamais accès (processus séparé).
 #[derive(Clone)]
 pub struct AppState {
     pub pool:   MySqlPool,
@@ -37,7 +40,11 @@ pub struct AppState {
 /// Contexte d'action injecté par le dispatcher dans chaque plugin.
 /// Contient tout ce dont le plugin a besoin pour exécuter son travail
 /// sans connaître les détails de la route ou de la config.
-#[derive(Debug, Clone)]
+///
+/// Sérialisable : c'est le contrat hôte → plugin quand le plugin tourne en
+/// MODE PROCESSUS (IPC JSON, voir `ipc.rs`). Les plugins natifs l'utilisent
+/// par référence, sans sérialisation.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ActionContext {
     // ── SQL ───────────────────────────────────────────────────────────────────
     pub sql:         String,
@@ -58,6 +65,9 @@ pub struct ActionContext {
     pub return_type: String,
     pub redirect_to: Option<String>,
     /// Corps brut de la requête (pour multipart/form-data)
+    /// En mode processus : exclu du JSON (`#[serde(skip)]`) et envoyé en octets
+    /// bruts juste après la trame JSON (voir `ipc::write_request`) — ni base64, ni copie.
+    #[serde(skip)]
     pub body_bytes:  Vec<u8>,
     /// Content-Type complet de la requête (nécessaire pour parser le boundary multipart)
     pub content_type: String,
@@ -79,12 +89,16 @@ pub struct ActionContext {
     pub row_link_col:          u8,
 }
 /// Résultat retourné par un plugin au dispatcher.
+/// Sérialisable : c'est le contrat plugin → hôte en mode processus (IPC JSON).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum PluginResult {
     /// Données JSON à sérialiser ou à passer au template Handlebars
     Data(serde_json::Value),
     /// Erreur générique → HTTP 500
     Error(String),
-    /// Login réussi → dispatcher pose les cookies et redirige
+    /// Login réussi → dispatcher pose les cookies, insère la session et redirige.
+    /// En mode processus le plugin n'a pas accès au cache de sessions : c'est le
+    /// DISPATCHER qui crée la session à partir de `session_id` et `user`.
     AuthSuccess {
         session_id:  String,
         jwt:         String,
@@ -93,19 +107,22 @@ pub enum PluginResult {
     },
     /// Login échoué → dispatcher redirige vers /login?error=1
     AuthError(String),
-    /// Logout → dispatcher supprime les cookies et redirige
+    /// Logout → dispatcher retire la session, efface les cookies et redirige
     AuthLogout {
         redirect_to: String,
     },
 }
 
-/// Trait que chaque plugin doit implémenter.
+/// Trait que chaque plugin DOIT implémenter en mode NATIF (cdylib `.so`).
 ///
 /// # Frontière cdylib
 /// Les plugins sont des `.so` / `.dll`. Chaque cdylib embarque
 /// potentiellement sa propre copie de Tokio/sqlx. Pour éviter la panique
 /// "this functionality requires a Tokio context", toute Future sqlx doit
 /// être exécutée via `tokio::task::block_in_place` + `handle.block_on(...)`.
+///
+/// En mode PROCESSUS, le plugin implémente `ipc::AsyncPlugin` (async, sans
+/// `AppState`) au lieu de ce trait.
 pub trait Plugin: Send + Sync {
     /// Identifiant unique du plugin (ex: "countries", "regions").
     fn name(&self) -> &'static str;
@@ -134,7 +151,10 @@ pub fn named_to_positional(
     sql:    &str,
     params: &std::collections::HashMap<String, String>,
 ) -> (String, Vec<String>) {
-    let re = regex::Regex::new(r":([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
+    // Regex compilée une seule fois pour toute la durée du processus.
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r":([a-zA-Z_][a-zA-Z0-9_]*)").unwrap());
     let mut values = Vec::new();
     let sql_out = re.replace_all(sql, |caps: &regex::Captures| {
         let name = &caps[1];

@@ -1,0 +1,11 @@
+[package]
+name = "loadtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+goose = "0.18"
+tokio = { version = "1", features = ["full"] }
+
+# Crate indépendante du workspace small-folks
+[workspace]

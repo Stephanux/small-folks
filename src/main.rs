@@ -3,7 +3,8 @@ mod app_security;
 mod helpers_hbs;   // ← nouveau pour gérer les helpers handlebars dans le dispatcher
 mod mqtt_worker;   // ← nouveau pour gérer les helpers handlebars dans le dispatcher
 mod ebpf_worker;  // ← décommenter quand EBPF_ENABLED=true
-use dispatcher::Dispatcher;
+use dispatcher::{plugin_name_from_path, Backend, Dispatcher};
+use plugin_core::client::{ManagedPlugin, PluginSpec};
 use libloading::{Library, Symbol};
 use mongodb::bson;
 use mongodb::options::{AuthMechanism, ClientOptions, Credential};
@@ -49,13 +50,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{}:{}", host, port);
 
     // ── Lecture de config_actions.json ────────────────────────────────────────
+    // Le JSON contient deux kinds de clés :
+    //   - les routes : "GET/login", "POST/countrie", ... → ActionConfig
+    //   - la section : "plugins" → { nom : { mode, bin, env, ... } }
     println!("Lecture de la configuration : {}", config_path);
     let config_str = std::fs::read_to_string(&config_path)
         .unwrap_or_else(|e| panic!("Impossible de lire {} : {}", config_path, e));
-    let config: HashMap<String, dispatcher::ActionConfig> =
-        serde_json::from_str(&config_str)
+    let root: serde_json::Value = serde_json::from_str(&config_str)
+        .unwrap_or_else(|e| panic!("JSON invalide dans {} : {}", config_path, e));
+    let root_obj = root.as_object()
+        .unwrap_or_else(|| panic!("{} doit contenir un objet JSON", config_path));
+    // Section optionnelle "plugins" : mode native/process par plugin.
+    let plugin_cfgs: HashMap<String, dispatcher::PluginConfig> =
+        match root_obj.get("plugins") {
+            Some(v) => serde_json::from_value(v.clone())
+                .unwrap_or_else(|e| panic!("Section 'plugins' invalide dans {} : {}", config_path, e)),
+            None => HashMap::new(),
+        };
+    // Les autres clés sont les routes.
+    let mut routes_json = serde_json::Map::new();
+    for (k, v) in root_obj {
+        if k != "plugins" {
+            routes_json.insert(k.clone(), v.clone());
+        }
+    }
+    let mut config: HashMap<String, dispatcher::ActionConfig> =
+        serde_json::from_value(serde_json::Value::Object(routes_json))
         .unwrap_or_else(|e| panic!("JSON invalide dans {} : {}", config_path, e));
     println!("  → {} actions chargées\n", config.len());
+
+    // ── Mode d'exécution effectif de chaque route ────────────────────────────
+    // Priorité : "mode" de la route  >  "mode" de la section "plugins"  >  "native".
+    // Le résultat est écrit dans action.mode : le dispatcher n'a plus qu'à le lire.
+    // `process_names` : plugins à lancer en processus (au moins une route le demande).
+    let mut process_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (route, a) in config.iter_mut() {
+        let path = match a.plugin.as_deref() {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => continue,
+        };
+        let name = plugin_name_from_path(&path);
+        let mut mode = a.mode.clone()
+            .or_else(|| plugin_cfgs.get(&name).map(|p| p.mode.clone()))
+            .unwrap_or_else(|| "native".to_string());
+        if mode != "native" && mode != "process" {
+            eprintln!("  ⚠ route '{}': mode '{}' inconnu (attendu native|process) — 'native' utilisé", route, mode);
+            mode = "native".to_string();
+        }
+        if mode == "process" {
+            if plugin_cfgs.get(&name).and_then(|p| p.bin.as_ref()).is_none() {
+                eprintln!("  ⚠ route '{}': mode 'process' mais plugin '{}' sans 'bin' dans la section \"plugins\"", route, name);
+            }
+            process_names.insert(name);
+        }
+        a.mode = Some(mode);
+    }
 
     // ── Pool MySQL ────────────────────────────────────────────────────────────
     println!("Connexion à la base de données...");
@@ -192,19 +241,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[main] EBPF_ENABLED absent ou false — firewall XDP désactivé");
     }
 
-    // ── Précache des plugins au démarrage ────────────────────────────────────
-    // On collecte les chemins uniques de plugins référencés dans le JSON
+    // ── Plugins : deux modes de déploiement (section "plugins" du JSON) ──────
+    //   "native"  (défaut) : la bibliothèque .so est chargée dans l'hôte
+    //                        (libloading) — comportement historique.
+    //   "process"          : le binaire est lancé en PROCESSUS SÉPARÉ et
+    //                        supervisé (relance auto en cas de crash) ;
+    //                        communication IPC par socket Unix (JSON).
+    //                        Intérêt pédagogique : crash isolé, redémarrage
+    //                        automatique, environnement sous liste blanche.
+    let socket_dir = std::path::PathBuf::from(
+        env::var("SF_SOCKET_DIR").unwrap_or_else(|_| "./run/plugins".to_string()));
+    std::fs::create_dir_all(&socket_dir)
+        .unwrap_or_else(|e| panic!("Impossible de créer {} : {}", socket_dir.display(), e));
+    {
+        // Dossier réservé à l'utilisateur courant (0700).
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket_dir,
+            std::fs::Permissions::from_mode(0o700));
+    }
+
+    // 1) Plugins processus : lancés + supervisés.
+    let mut backends: HashMap<String, Backend> = HashMap::new();
+    let mut managed: Vec<(String, ManagedPlugin)> = Vec::new();
+    for (name, pcfg) in &plugin_cfgs {
+        // Lancé si déclaré "process" OU demandé en "process" par au moins une route.
+        if pcfg.mode != "process" && !process_names.contains(name) { continue; }
+        let bin = match &pcfg.bin {
+            Some(b) => b.clone(),
+            None => {
+                eprintln!("  ✗ plugin '{}': mode 'process' mais champ 'bin' absent — plugin indisponible", name);
+                continue;
+            }
+        };
+        // Liste blanche : le plugin ne reçoit QUE ces variables (env_clear).
+        let mut penv: HashMap<String, String> = HashMap::new();
+        for key in &pcfg.env {
+            match env::var(key) {
+                Ok(v)  => { penv.insert(key.clone(), v); }
+                Err(_) => eprintln!("  ⚠ plugin '{}': variable '{}' absente de l'environnement (.env)", name, key),
+            }
+        }
+        let mp = ManagedPlugin::spawn(PluginSpec {
+            name:      name.clone(),
+            bin:       std::path::PathBuf::from(&bin),
+            socket:    socket_dir.join(format!("{}.sock", name)),
+            env:       penv,
+            max_conns: pcfg.max_conns,
+            timeout:   std::time::Duration::from_secs(pcfg.timeout_secs),
+        });
+        managed.push((name.clone(), mp));
+    }
+
+    // Attente brève du readiness (le superviseur continue de relancer en fond).
+    if !managed.is_empty() {
+        println!("Plugins en mode processus :");
+        for (name, mp) in &managed {
+            match mp.wait_ready(std::time::Duration::from_secs(3)).await {
+                Ok(()) => println!("  ✓ {} prêt", name),
+                Err(e) => eprintln!("  ⚠ {} pas encore prêt : {} (nouvelles tentatives en arrière-plan)", name, e),
+            }
+        }
+    }
+
+    // 2) Plugins natifs : préchargés depuis les chemins référencés dans le
+    //    JSON, en écartant ceux configurés en mode "process" (seul le
+    //    binaire sert dans ce cas).
+    //    Une .so est chargée dès qu'au moins UNE route l'utilise en mode natif
+    //    (même si le plugin est "process" par défaut dans la section "plugins").
     let plugin_paths: std::collections::HashSet<String> = config.values()
-        .filter_map(|a| {
-            if a.plugin.as_deref().unwrap_or("").is_empty() { None }
-            else { a.plugin.clone() }
-        })
+        .filter(|a| a.mode.as_deref() == Some("native"))
+        .filter_map(|a| a.plugin.clone().filter(|p| !p.is_empty()))
         .collect();
 
     let mut _libraries: Vec<Library> = Vec::new();
     let mut registry = PluginRegistry::new();
 
-    println!("Chargement des plugins :");
+    println!("Chargement des plugins natifs :");
     for path in &plugin_paths {
         unsafe {
             match Library::new(path) {
@@ -222,10 +334,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // 3) Assemblage des backends : natifs d'abord, puis processus.
+    for (name, p) in registry.plugins {
+        backends.insert(format!("{}:native", name), Backend::Native(Arc::from(p)));
+    }
+    for (name, mp) in managed {
+        backends.insert(format!("{}:process", name), Backend::Process(Arc::new(mp)));
+    }
+
     // ── Dispatcher ───────────────────────────────────────────────────────────
     let dispatcher = Arc::new(Dispatcher::new(
         config,
-        registry.plugins,
+        backends,
         &templates_dir,
     )?);
 

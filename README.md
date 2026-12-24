@@ -4,7 +4,7 @@
   <img src="https://mascaron.net/logo_small-folks-v1.png" alt="Logo Rust Framework small-Folks" />
 </p>
 
-Framework web **Rust** basé sur **Tide** avec un système de plugins dynamiques (`cdylib`).
+Framework web **Rust** basé sur **Tide** avec un système de plugins dynamiques (`cdylib`, ou binaires séparés joints par une socket Unix).
 Routes, requêtes SQL/MongoDB, vues et ressources sont entièrement configurées dans `config_actions.json` **sans recompilation**.
 
 > **NB :** Small-Folks est développé pour un usage **pédagogique** (IUT Réseaux & Télécoms), il n'est pas destiné à la production.
@@ -21,15 +21,16 @@ Routes, requêtes SQL/MongoDB, vues et ressources sont entièrement configurées
 6. [Formulaires pilotés par la config](#formulaires-pilotés-par-la-config--fields_meta-et-fields)
 7. [plugin-core — types partagés (FFI)](#plugin-core--types-partagés-ffi)
 8. [Règles critiques FFI cdylib (runtime et pool par plugin)](#règles-critiques-ffi-cdylib)
-9. [Helpers Handlebars](#helpers-handlebars-srchelpers_hbsrs)
-10. [Sécurité](#sécurité-srcapp_securityrs)
-11. [Authentification](#authentification-plugin_auth)
-12. [Upload de fichiers](#upload-de-fichiers)
-13. [Health check, MQTT, Chart.js, eBPF](#health-check-plugin_health)
-14. [Variables d'environnement](#variables-denvironnement-env)
-15. [Compilation, lancement et déploiement (systemd)](#compilation-et-lancement)
-16. [Tests de charge et de concurrence](#tests-de-charge-et-de-concurrence)
-17. [Performances](#performances-release-localhost)
+9. [Natif ou process](#natif-ou-process)
+10. [Helpers Handlebars](#helpers-handlebars-srchelpers_hbsrs)
+11. [Sécurité](#sécurité-srcapp_securityrs)
+12. [Authentification](#authentification-plugin_auth)
+13. [Upload de fichiers](#upload-de-fichiers)
+14. [Health check, MQTT, Chart.js, eBPF](#health-check-plugin_health)
+15. [Variables d'environnement](#variables-denvironnement-env)
+16. [Compilation, lancement et déploiement (systemd)](#compilation-et-lancement)
+17. [Tests de charge et de concurrence](#tests-de-charge-et-de-concurrence)
+18. [Performances](#performances-release-localhost)
 
 ---
 
@@ -43,7 +44,8 @@ Routes, requêtes SQL/MongoDB, vues et ressources sont entièrement configurées
 | sqlx | 0.7 | accès MySQL, requêtes préparées |
 | mongodb | 3.5 | driver MongoDB zero-copy (RawDocumentBuf) |
 | Handlebars | 6.4 | templates HTML avec partials |
-| libloading | 0.8 | chargement dynamique des `.so` |
+| libloading | 0.8 | chargement dynamique des `.so` (mode natif) |
+| Socket Unix (tokio) | — | communication hôte ⇄ plugins en mode `process` |
 | jsonwebtoken | 9 | JWT HS256 pour l'authentification |
 | multer | 3 | parsing multipart/form-data |
 | uuid | 1 | génération d'identifiants uniques |
@@ -90,10 +92,14 @@ small-folks/
 │   ├── plugin-core/
 │   │   └── src/
 │   │       ├── lib.rs               ← traits, types partagés (FFI) + named_to_positional
-│   │       └── db.rs                ← runtime Tokio + pool MySQL PROPRES À CHAQUE PLUGIN
+│   │       ├── db.rs                ← runtime Tokio + pool MySQL PROPRES À CHAQUE PLUGIN (mode natif)
+│   │       ├── ipc.rs               ← protocole hôte ⇄ plugin + serve() (mode process)
+│   │       └── client.rs            ← PluginClient + superviseur de processus (mode process)
 │   ├── plugin_sql/src/lib.rs        ← SQL générique + ressources + form
+│   ├── plugin_sql/src/main.rs       ← même plugin en binaire (mode process)
 │   ├── plugin_mongo/src/lib.rs      ← MongoDB avec MongoContext autonome
 │   ├── plugin_auth/src/lib.rs       ← login / logout / JWT / sessions
+│   ├── plugin_auth/src/main.rs      ← même plugin en binaire (mode process)
 │   ├── plugin_upload/src/lib.rs     ← upload multipart → disque + MySQL
 │   ├── plugin_sql_upload/src/lib.rs ← formulaire texte + fichier → SQL + disque
 │   └── plugin_health/src/lib.rs     ← métriques serveur + ping BDD
@@ -121,6 +127,7 @@ small-folks/
 │   ├── css/styles.css               ← styles globaux + formulaires + dashboard
 │   └── images/                      ← favicon, logos
 ├── uploads/                         ← fichiers uploadés (UUID.ext)
+├── run/plugins/                     ← sockets Unix des plugins en mode process (créé au démarrage)
 ├── resources/                       ← logos et schémas du framework
 └── sql/
     ├── create_countries.sql
@@ -163,23 +170,25 @@ Dispatcher : rendu selon return_type
 HTTP response
 ```
 
+> En mode `process`, l'étape `spawn_blocking → plugin.execute(ctx, state)` est remplacée par un échange sur une socket Unix avec un binaire séparé (voir [Natif ou process](#natif-ou-process)).
+
 ---
 
 ## Le dispatcher en détail
 
 ### Comment une requête est routée vers un plugin
 
-Le `Dispatcher` (`src/dispatcher.rs`) possède trois éléments : l'annuaire des actions lu dans `config_actions.json`, la table des plugins déjà chargés (`HashMap<String, Box<dyn Plugin>>`) et le moteur Handlebars. Pour chaque requête :
+Le `Dispatcher` (`src/dispatcher.rs`) possède trois éléments : l'annuaire des actions lu dans `config_actions.json`, la table des backends de plugins (`.so` chargées ou processus lancés, indexés par `nom:mode`) et le moteur Handlebars. Pour chaque requête :
 
 1. **Résolution de l'action** : la clé `"MÉTHODE/chemin"` (ex. `GET/capteurs/chart/:sensor_id`) est recherchée dans `config_actions.json`. Les segments `:param` de l'URL, la query string et le corps du formulaire sont fusionnés dans `ctx.params`.
 2. **Authentification et rôles** : si l'action porte `"auth": true` (ou une liste `"roles"` non vide), le dispatcher vérifie le cookie `session_id` (voir la section Authentification), puis, si `roles` est défini, que la `function` de l'utilisateur figure dans la liste (sinon `403`) avant d'aller plus loin.
-3. **Choix du plugin** : si le champ `plugin` est non vide, le dispatcher en extrait le nom à partir du chemin du `.so`, puis cherche ce nom dans sa table de plugins. Un plugin absent produit une erreur HTTP 500 (« Plugin non chargé »).
-4. **Exécution** : le dispatcher appelle `plugin.execute(&ctx, &state)`. L'`ActionContext` transporte tout ce dont le plugin a besoin (`sql`, `collection`, `params`...), si bien que le plugin ignore tout de la route.
+3. **Choix du plugin** : si le champ `plugin` est non vide, le dispatcher en extrait le nom à partir du chemin du `.so`, détermine le **mode** d'exécution de la route (`native` ou `process`, voir [Natif ou process](#natif-ou-process)), puis cherche le backend `nom:mode`. Un backend absent produit une erreur HTTP 500 (« Plugin non chargé »).
+4. **Exécution** : le dispatcher appelle `plugin.execute(&ctx, &state)` (mode `native`) ou envoie le contexte au processus du plugin sur sa socket (mode `process`). L'`ActionContext` transporte tout ce dont le plugin a besoin (`sql`, `collection`, `params`...), si bien que le plugin ignore tout de la route.
 5. **Traitement du résultat** : selon le `PluginResult` renvoyé (`Data`, `Error`, `AuthSuccess`, `AuthError`, `AuthLogout`), le dispatcher rend une vue, renvoie du JSON, redirige (HTTP 303) ou affiche une erreur.
 
 Une action sans clé `plugin` ni `sql` reste possible : le dispatcher construit alors lui-même un formulaire à partir de la clé `fields` (voir plus bas).
 
-> **Concurrence** : `Plugin::execute` est synchrone. Le dispatcher l'exécute dans `spawn_blocking` (pool bloquant de tokio) pour ne pas bloquer les threads de Tide. Voir [Threads et cycle de vie](#threads-et-cycle-de-vie).
+> **Concurrence** : `Plugin::execute` est synchrone. Le dispatcher l'exécute dans `spawn_blocking` (pool bloquant de tokio) pour ne pas bloquer les threads de Tide. Voir [Threads et cycle de vie](#threads-et-cycle-de-vie). En mode `process`, l'appel est un vrai `await` sur une socket : aucun thread n'est bloqué.
 
 ### Enveloppe des données avant le rendu
 
@@ -273,11 +282,14 @@ Après un login réussi, la cible est `LOGIN_REDIRECT` si `next` est vide, sinon
 
 ## config_actions.json — référence complète
 
+Le fichier peut commencer par un bloc spécial `"plugins"` qui déclare le mode d'exécution de chaque plugin (voir [Natif ou process](#natif-ou-process)) ; toutes les autres clés sont des routes.
+
 ### Champs disponibles
 
 | Champ | Type | Défaut | Description |
 |---|---|---|---|
-| `plugin` | string | — | Chemin vers le `.so` |
+| `plugin` | string | — | Chemin vers le `.so` (en mode `process`, il ne sert qu'à désigner le plugin par son nom) |
+| `mode` | string | celui du plugin | `native` ou `process` : impose le mode d'exécution de cette route (voir [Natif ou process](#natif-ou-process)) |
 | `sql` | string | — | Requête SQL avec `:param` (utilisé aussi par plugin_auth) |
 | `sql_upload` | string | — | Requête INSERT pour la table uploads (plugin_sql_upload) |
 | `collection` | string | — | Collection MongoDB |
@@ -507,6 +519,8 @@ pub fn sql_ctx() -> Result<&'static SqlContext, String>
 
 ## Règles critiques FFI cdylib
 
+> Ces règles concernent le mode **natif** (`.so`). Un plugin en mode `process` est un programme autonome : il possède déjà son propre runtime et son propre pool (voir [Natif ou process](#natif-ou-process)).
+
 ### Edition Rust
 ```
 Cargo.toml principal (binaire small-folks) → edition = "2024"
@@ -639,6 +653,105 @@ Exemple :
 
 ---
 
+## Natif ou process
+
+![Schéma comparatif : plugin .so (natif) ou binaire + socket Unix (process)](https://mascaron.net/schema_so_vs_socket_small_folks.svg)
+
+Un plugin peut s'exécuter de deux façons. Le choix se fait dans `config_actions.json`, sans modifier les routes :
+
+| | `native` (défaut) | `process` |
+|---|---|---|
+| Forme | bibliothèque `.so` (`cdylib`) chargée dans l'hôte (`dlopen`) | binaire séparé, lancé et surveillé par l'hôte |
+| Appel | `Plugin::execute(&ctx, &state)` dans `spawn_blocking` | message JSON sur une socket Unix, `await` asynchrone |
+| Isolation | aucune : même mémoire, mêmes droits, mêmes secrets | processus distinct : un plantage n'abat que le plugin |
+| Environnement | celui de l'hôte | liste blanche `env` propre au plugin |
+| Surcoût par appel | ~0 | +30 µs (petite réponse) à +0,2 ms (upload d'1 Mo), mesurés |
+| Code du plugin | `src/lib.rs` synchrone + `plugin_entry` | `src/main.rs` asynchrone + `plugin_core::ipc::serve(...)` |
+
+### Le bloc `plugins` (en tête du fichier)
+
+`config_actions.json` peut commencer par une clé spéciale `"plugins"` ; toutes les autres clés sont des routes. Un plugin non déclaré est en mode `native`.
+
+```json
+{
+    "plugins": {
+        "auth": {
+            "mode": "process",
+            "bin": "./target/release/plugin_auth",
+            "env": ["DATABASE_URL", "JWT_SECRET", "SESSION_TTL_SECONDS"],
+            "max_conns": 8,
+            "timeout_secs": 10
+        },
+        "sql": {
+            "mode": "process",
+            "bin": "./target/release/plugin_sql",
+            "env": ["DATABASE_URL"]
+        }
+    },
+    "GET/users": {
+        "plugin": "./target/release/libplugin_sql.so",
+        "sql": "SELECT ... FROM users",
+        "view": "generics/tableGeneric.hbs",
+        "return_type": "html"
+    }
+}
+```
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `mode` | `native` | `native` ou `process` |
+| `bin` | — | chemin du binaire (obligatoire en mode `process`) |
+| `env` | `[]` | **liste blanche** des variables d'environnement transmises au plugin : le reste est coupé. Les valeurs viennent de l'environnement de l'hôte (`.env`) ; une variable absente est signalée au démarrage |
+| `max_conns` | `8` | nombre maximal d'appels simultanés vers ce plugin |
+| `timeout_secs` | `10` | durée maximale d'un appel (au-delà : `504`) |
+
+La clé d'un plugin (`auth`, `sql`…) est son **nom**, celui que le dispatcher déduit du chemin `"plugin"` d'une route (`libplugin_sql.so` → `sql`). Les routes gardent leur chemin en `.so` : en mode `process`, il ne sert qu'à nommer le plugin.
+
+### L'attribut `mode` d'une route
+
+Une route peut imposer son propre mode, qui l'emporte sur celui du plugin :
+
+```json
+"GET/users": { "plugin": "./target/release/libplugin_sql.so", "mode": "native", "sql": "..." }
+```
+
+Le mode effectif d'une route est, dans l'ordre : son `"mode"`, sinon le `"mode"` du plugin dans `plugins`, sinon `native`. Un même plugin peut donc servir une route en `.so` et une autre en processus : la `.so` est chargée si au moins une route l'utilise en natif, et le binaire est lancé si le plugin ou au moins une route le demande en `process`. Une valeur inconnue produit un avertissement et retombe sur `native`. Tout changement de mode impose un redémarrage du serveur.
+
+### Ce qui change en mode `process`
+
+- **Appel** : le dispatcher lance l'appel sur le runtime tokio de l'hôte (`handle.spawn(...)`). Tide tourne sur async-std, or une socket tokio exige un contexte tokio. Plus de `spawn_blocking`, aucun thread bloqué.
+- **Erreurs** : plugin injoignable ou planté → `502`, délai dépassé → `504` (page `error.hbs` « Service indisponible »). Le superviseur relance le binaire (délai de 100 ms à 5 s). Un appel n'est jamais rejoué.
+- **Sessions** : le plugin n'a plus accès à `AppState`. Le dispatcher crée la session sur `AuthSuccess`, la supprime sur `AuthLogout` et répond lui-même à l'opération `me`. Le contrôle `auth` / `roles` reste toujours dans le dispatcher.
+- **`plugin_auth`** : `JWT_SECRET` est obligatoire (sans lui, le plugin refuse de démarrer). Ajouter aussi `SESSION_TTL_SECONDS` à sa liste `env`, pour que la durée du JWT suive celle des cookies.
+- **Code d'un plugin** : un `main.rs` asynchrone, avec son propre pool MySQL.
+
+```rust
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let pool = /* pool MySQL propre au processus */;
+    plugin_core::ipc::serve(MonPlugin { pool }).await   // MonPlugin implémente AsyncPlugin
+}
+```
+
+- **Protocole** (`plugin_core::ipc`) : trame = 4 octets (longueur, big-endian) + JSON ; handshake de version à la connexion ; le corps des uploads suit la trame en octets bruts. Les sockets sont dans `SF_SOCKET_DIR` (défaut `./run/plugins`) : dossier en `0700`, sockets en `0600`, appelant vérifié par `SO_PEERCRED`.
+
+### Vérifier et observer
+
+```bash
+cargo build --release --all           # produit aussi target/release/plugin_auth et plugin_sql
+ps aux | grep -E 'plugin_(auth|sql)'  # un processus par plugin en mode process
+ls ./run/plugins/                     # auth.sock  sql.sock
+
+# TP : voir passer les trames (strace suit aussi les plugins lancés par l'hôte)
+strace -f -e trace=sendto,recvfrom -s 2000 -o trace.txt ./target/release/small-folks
+```
+
+Au démarrage, `Plugins en mode processus : ✓ auth prêt` confirme le lancement. Sous « Chargement des plugins natifs », seuls les plugins en mode natif apparaissent.
+
+> **Limites** : pas d'annulation au timeout (le plugin termine sa requête) ; pas de vérification d'intégrité du binaire ; `plugin_upload`, `plugin_sql_upload`, `plugin_health` et `plugin_mongo` restent natifs ; identifiants et JWT circulent en clair sur la socket (usage pédagogique : prévoir des instances individuelles pour les TP d'observation). Avec systemd, préférer un chemin court (`SF_SOCKET_DIR=/run/small-folks` et `RuntimeDirectory=small-folks`) : une socket Unix est limitée à 108 caractères.
+
+---
+
 ## Helpers Handlebars (src/helpers_hbs.rs)
 
 Centralisés dans `src/helpers_hbs.rs`, enregistrés via `crate::helpers_hbs::register_all(&mut hbs)`.
@@ -732,6 +845,8 @@ L'authentification repose sur trois opérations de `plugin_auth`, choisies par l
 2. **Sessions** : elles sont conservées en mémoire du serveur (`Arc<Mutex<HashMap>>`) et expirent après `SESSION_TTL_SECONDS`. Un redémarrage du serveur les efface donc toutes.
 3. **Contrôle d'accès** : pour toute action portant `"auth": true`, le dispatcher lit le cookie `session_id` (injecté dans `ctx.params`) et vérifie qu'il correspond à une session non expirée. Sinon, il refuse l'accès ou redirige vers `/login`.
 4. **Logout** : `AuthLogout` supprime la session et redirige vers `redirect_to`.
+
+> **Mode `process`** : `plugin_auth` n'a pas accès au cache de sessions de l'hôte. Il vérifie les identifiants et génère `session_id` et JWT ; le dispatcher crée la session sur `AuthSuccess`, la supprime sur `AuthLogout` et répond lui-même à `me`. `JWT_SECRET` y est **obligatoire** et, comme `SESSION_TTL_SECONDS`, doit figurer dans la liste `env` du plugin (voir [Natif ou process](#natif-ou-process)).
 
 Le JWT contient l'identifiant et le nom de l'utilisateur, sa fonction et les dates d'émission et d'expiration (`iat`, `exp`), repris des alias SQL ci-dessous.
 
@@ -1066,6 +1181,10 @@ JWT_SECRET=chaine-secrete-32-chars-minimum
 SESSION_TTL_SECONDS=3600
 LOGIN_REDIRECT=/index
 
+# Plugins en mode process (voir « Natif ou process »)
+# SF_SOCKET_DIR=./run/plugins        # dossier des sockets Unix (chemin court : limite de 108 caractères)
+#                                    # toute variable citée dans "env" d'un plugin doit être définie ici
+
 # Pools et threads
 PLUGIN_DB_MAX_CONNECTIONS=5          # connexions MySQL PAR plugin SQL (défaut : 5)
 # ASYNC_GLOBAL_EXECUTOR_THREADS=4    # optionnel : threads de l'exécuteur Tide (défaut : nb de cœurs).
@@ -1121,6 +1240,7 @@ sudo ./target/release/small-folks
 
 - Les `.so` dans `config_actions.json` doivent pointer vers `./target/release/`. Mélanger binaire release et `.so` debug provoque un coredump.
 - **Arrêter le serveur avant de recompiler** : remplacer un `.so` chargé par un serveur en marche peut le faire planter.
+- Plugins en mode `process` : `cargo build --release --all` produit aussi les binaires (`target/release/plugin_auth`, `target/release/plugin_sql`) cités par `bin` dans le bloc `plugins`. Arrêter le serveur avant de les recompiler, comme pour les `.so`.
 - Modification de code Rust (`src/`, `plugins/`) → recompilation obligatoire. Modification de `config_actions.json` ou d'un `.hbs` → simple redémarrage.
 
 ### Service systemd

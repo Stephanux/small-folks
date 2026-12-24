@@ -1,4 +1,26 @@
 {
+    "plugins": {
+        "auth": {
+        "mode": "process",
+        "bin": "./target/release/plugin_auth",
+        "env": [
+            "DATABASE_URL",
+            "JWT_SECRET",
+            "SESSION_TTL_SECONDS"
+        ],
+        "max_conns": 8,
+        "timeout_secs": 10
+        },
+        "sql": {
+        "mode": "process",
+        "bin": "./target/release/plugin_sql",
+        "env": [
+            "DATABASE_URL"
+        ],
+        "max_conns": 8,
+        "timeout_secs": 10
+        }
+    },
     "GET/error": {
         "plugin": "",
         "sql": "",
@@ -84,6 +106,7 @@
         "row_link":    "/view/user",
         "row_link_col": 0,
         "auth": true,
+        "mode": "native",
         "roles": ["administrateur", "enseignant"],
         "return_type": "html"
     },
