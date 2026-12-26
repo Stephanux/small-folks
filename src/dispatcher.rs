@@ -6,6 +6,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tide::{Request, Response};
 
+/// Affichage du JSON envoyé aux templates, activé par SF_DEBUG_DATA=1 (ou true).
+/// Lu une seule fois, au premier rendu : à n'activer qu'en développement,
+/// la sortie peut dépasser 20 Ko par requête et ralentir le serveur.
+fn debug_data_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SF_DEBUG_DATA")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
 /// Structure d'une action dans config_actions.json
 fn default_form_columns() -> u8 { 1 }
 fn default_row_link_col() -> u8 { 1 }
@@ -602,10 +614,12 @@ impl Dispatcher {
                         m.entry("user").or_insert_with(|| user.clone());
                     }
 
-                    // DEBUG temporaire — JSON final envoyé au template
-                    println!("[dispatcher] data envoyée au template '{}' :\n{}",
-                        sanitize_log(view_name),
-                        serde_json::to_string_pretty(&data).unwrap_or_default());
+                    // Debug : JSON final envoyé au template (SF_DEBUG_DATA=1 dans .env)
+                    if debug_data_enabled() {
+                        println!("[dispatcher] data envoyée au template '{}' :\n{}",
+                            sanitize_log(view_name),
+                            serde_json::to_string_pretty(&data).unwrap_or_default());
+                    }
 
                     match self.hbs.render(view_name, &data) {
                         Ok(html) => Ok(Response::builder(200)

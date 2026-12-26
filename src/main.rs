@@ -351,8 +351,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Serveur Tide ──────────────────────────────────────────────────────────
     let mut app = tide::with_state(state);
-    tide::log::start();
-    app.with(tide::log::LogMiddleware::new());
+    // Journal HTTP (2 lignes par requête) : désactivable avec SF_HTTP_LOG=0 dans .env
+    if env::var("SF_HTTP_LOG").map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "no")).unwrap_or(true) {
+        tide::log::start();
+        app.with(tide::log::LogMiddleware::new());
+    }
 
     //── Static directories ──────────────────────────────────────────────────────────
     app.at("/images").serve_dir("public/images/")?;

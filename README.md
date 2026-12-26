@@ -1185,6 +1185,11 @@ LOGIN_REDIRECT=/index
 # SF_SOCKET_DIR=./run/plugins        # dossier des sockets Unix (chemin court : limite de 108 caractères)
 #                                    # toute variable citée dans "env" d'un plugin doit être définie ici
 
+# Journaux
+# SF_HTTP_LOG=0                      # désactive le journal HTTP de Tide (actif par défaut)
+# SF_DEBUG_DATA=1                    # affiche le JSON envoyé à chaque template (développement seulement :
+#                                    # jusqu'à 20 Ko par requête, ralentit fortement le serveur dans un terminal)
+
 # Pools et threads
 PLUGIN_DB_MAX_CONNECTIONS=5          # connexions MySQL PAR plugin SQL (défaut : 5)
 # ASYNC_GLOBAL_EXECUTOR_THREADS=4    # optionnel : threads de l'exécuteur Tide (défaut : nb de cœurs).
