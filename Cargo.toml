@@ -9,8 +9,6 @@ members = [
     "plugins/plugin_upload",
     "plugins/plugin_health",
     "plugins/plugin_sql_upload",
-    "tools/plugin_echo",
-    "tools/bench_host",
 ]
 
 [package]
